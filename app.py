@@ -16,6 +16,7 @@ from google.genai import errors, types
 from google.oauth2.service_account import Credentials
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel
+from datetime import datetime, timedelta, timezone
 
 BASE_DIR = Path(__file__).parent
 LOGO_PATH = BASE_DIR / "logo-bmkg.jpg"
@@ -198,7 +199,8 @@ def simpan():
         if ganda:
             st.session_state.notif = ("warning", "Surat ini sudah ada di arsip.")
             return
-        baru = {"Timestamp": datetime.now().strftime("%d-%m-%Y %H:%M:%S")}
+        wib = timezone(timedelta(hours=7))
+baru = {"Timestamp": datetime.now(wib).strftime("%d-%m-%Y %H:%M:%S")}
         baru.update({LABEL[k]: v for k, v in data.items()})
         tambah_baris_arsip(baru)
     except Exception as e:
