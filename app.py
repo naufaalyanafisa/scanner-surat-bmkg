@@ -6,18 +6,18 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+import gspread
 import httpx
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
-from openpyxl import Workbook
+from google.oauth2.service_account import Credentials
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).parent
-ARSIP = BASE_DIR / "arsip_surat_masuk.xlsx"
 LOGO_PATH = BASE_DIR / "logo-bmkg.jpg"
 load_dotenv(BASE_DIR / ".env")
 
@@ -29,6 +29,7 @@ LABEL = {
     "sifat_surat": "Sifat Surat",
     "isi_ringkas": "Isi Ringkas",
 }
+KOLOM_ARSIP = ["Timestamp", *LABEL.values()]
 SIFAT = ["", "Biasa", "Penting", "Segera", "Rahasia"]
 
 PROMPT = """Ini foto surat resmi berbahasa Indonesia. Ekstrak datanya.
@@ -43,168 +44,178 @@ Aturan:
 
 
 class DataSurat(BaseModel):
-  nomor_surat: str
-  tanggal_surat: str
-  instansi_pengirim: str
-  perihal: str
-  sifat_surat: str
-  isi_ringkas: str
+    nomor_surat: str
+    tanggal_surat: str
+    instansi_pengirim: str
+    perihal: str
+    sifat_surat: str
+    isi_ringkas: str
 
 
 def baca_setting(nama, bawaan=""):
-  """Ambil dari .env, lalu dari st.secrets (Streamlit Cloud)."""
-  if os.getenv(nama):
-    return os.getenv(nama)
-  try:
-    return st.secrets.get(nama, bawaan)
-  except Exception:
-    return bawaan
+    """Ambil dari .env, lalu dari st.secrets (Streamlit Cloud)."""
+    if os.getenv(nama):
+        return os.getenv(nama)
+    try:
+        return st.secrets.get(nama, bawaan)
+    except Exception:
+        return bawaan
+
+
+def get_worksheet():
+    """Membuka koneksi ke Google Sheet menggunakan Service Account di Secrets."""
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds = Credentials.from_service_account_info(
+        st.secrets["gcp_service_account"], scopes=scopes
+    )
+    client = gspread.authorize(creds)
+    sheet = client.open_by_url(st.secrets["SHEET_URL"])
+    return sheet.sheet1
 
 
 def get_logo_html() -> str:
-  """Menampilkan logo BMKG menyatu dengan header + teks STAMET SSK II & BMKG."""
-  if LOGO_PATH.exists():
-    img_bytes = LOGO_PATH.read_bytes()
-    encoded = base64.b64encode(img_bytes).decode()
-    ext = LOGO_PATH.suffix.lstrip(".").lower()
-    mime = "jpeg" if ext in ("jpg", "jpeg") else "png"
-    return (
-        '<div class="bmkg-logo-wrap">'
-        '<span class="bmkg-logo-top">STAMET SSK II</span>'
-        f'<img src="data:image/{mime};base64,{encoded}" class="bmkg-logo"'
-        ' alt="Logo BMKG">'
-        '<span class="bmkg-logo-bottom">BMKG</span>'
-        "</div>"
-    )
-  return '<div class="bmkg-logo-placeholder">LOGO<br>BMKG</div>'
+    """Menampilkan logo BMKG menyatu dengan header + teks STAMET SSK II & BMKG."""
+    if LOGO_PATH.exists():
+        img_bytes = LOGO_PATH.read_bytes()
+        encoded = base64.b64encode(img_bytes).decode()
+        ext = LOGO_PATH.suffix.lstrip(".").lower()
+        mime = "jpeg" if ext in ("jpg", "jpeg") else "png"
+        return (
+            '<div class="bmkg-logo-wrap">'
+            '<span class="bmkg-logo-top">STAMET SSK II</span>'
+            f'<img src="data:image/{mime};base64,{encoded}" class="bmkg-logo"'
+            ' alt="Logo BMKG">'
+            '<span class="bmkg-logo-bottom">BMKG</span>'
+            "</div>"
+        )
+    return '<div class="bmkg-logo-placeholder">LOGO<br>BMKG</div>'
 
 
 def kompres_gambar(data: bytes) -> bytes:
-  img = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
-  img = img.convert("RGB")
-  img.thumbnail((1600, 1600))
-  keluaran = io.BytesIO()
-  img.save(keluaran, "JPEG", quality=85)
-  return keluaran.getvalue()
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    img = img.convert("RGB")
+    img.thumbnail((1600, 1600))
+    keluaran = io.BytesIO()
+    img.save(keluaran, "JPEG", quality=85)
+    return keluaran.getvalue()
 
 
 def ekstrak_surat(gambar: bytes, api_key: str) -> dict:
-  client = genai.Client(
-      api_key=api_key,
-      http_options=types.HttpOptions(timeout=60_000),
-  )
-  respons = client.models.generate_content(
-      model=baca_setting("GEMINI_MODEL", "gemini-2.5-flash"),
-      contents=[
-          types.Part.from_bytes(data=gambar, mime_type="image/jpeg"),
-          PROMPT,
-      ],
-      config=types.GenerateContentConfig(
-          response_mime_type="application/json",
-          response_schema=DataSurat,
-      ),
-  )
-  hasil = DataSurat.model_validate_json(respons.text or "").model_dump()
-  hasil = {k: v.strip() for k, v in hasil.items()}
-  sifat = hasil["sifat_surat"].capitalize()
-  hasil["sifat_surat"] = sifat if sifat in SIFAT else ""
-  return hasil
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=60_000),
+    )
+    respons = client.models.generate_content(
+        model=baca_setting("GEMINI_MODEL", "gemini-2.5-flash"),
+        contents=[
+            types.Part.from_bytes(data=gambar, mime_type="image/jpeg"),
+            PROMPT,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=DataSurat,
+        ),
+    )
+    hasil = DataSurat.model_validate_json(respons.text or "").model_dump()
+    hasil = {k: v.strip() for k, v in hasil.items()}
+    sifat = hasil["sifat_surat"].capitalize()
+    hasil["sifat_surat"] = sifat if sifat in SIFAT else ""
+    return hasil
 
 
 def pesan_error(e: Exception) -> str:
-  if isinstance(e, errors.APIError):
-    if e.code == 429:
-      return (
-          "Kuota Gemini habis atau terlalu banyak permintaan. Coba lagi nanti."
-      )
-    if e.code in (401, 403) or "API key" in str(e):
-      return "API key ditolak. Periksa GEMINI_API_KEY."
-    if e.code == 404:
-      return "Model tidak tersedia. Ganti GEMINI_MODEL di file .env."
-    return f"Layanan Gemini bermasalah (kode {e.code}). Coba lagi."
-  if isinstance(e, httpx.HTTPError):
-    return "Koneksi ke Gemini gagal. Periksa internet lalu coba lagi."
-  if isinstance(e, UnidentifiedImageError):
-    return "File gambar rusak atau formatnya tidak didukung."
-  if isinstance(e, ValueError):
-    return "Hasil tidak terbaca. Foto ulang dengan lebih terang dan tegak lurus."
-  return f"Terjadi kesalahan: {type(e).__name__}. Coba lagi."
+    if isinstance(e, errors.APIError):
+        if e.code == 429:
+            return "Kuota Gemini habis atau terlalu banyak permintaan. Coba lagi nanti."
+        if e.code in (401, 403) or "API key" in str(e):
+            return "API key ditolak. Periksa GEMINI_API_KEY."
+        if e.code == 404:
+            return "Model tidak tersedia. Ganti GEMINI_MODEL di file .env."
+        return f"Layanan Gemini bermasalah (kode {e.code}). Coba lagi."
+    if isinstance(e, httpx.HTTPError):
+        return "Koneksi ke Gemini gagal. Periksa internet lalu coba lagi."
+    if isinstance(e, UnidentifiedImageError):
+        return "File gambar rusak atau formatnya tidak didukung."
+    if isinstance(e, ValueError):
+        return "Hasil tidak terbaca. Foto ulang dengan lebih terang dan tegak lurus."
+    return f"Terjadi kesalahan: {type(e).__name__}. Coba lagi."
 
 
 def muat_arsip() -> pd.DataFrame:
-  if not ARSIP.exists():
-    return pd.DataFrame(columns=["Timestamp", *LABEL.values()])
-  return pd.read_excel(ARSIP, dtype=str, keep_default_na=False)
+    ws = get_worksheet()
+    rows = ws.get_all_values()
+    if len(rows) <= 1:
+        return pd.DataFrame(columns=KOLOM_ARSIP)
+    header = rows[0]
+    data = rows[1:]
+    # Pastikan jumlah kolom tiap baris seragam
+    data = [r + [""] * (len(header) - len(r)) for r in data]
+    return pd.DataFrame(data, columns=header)
 
 
-def tulis_arsip(df: pd.DataFrame):
-  wb = Workbook()
-  ws = wb.active
-  ws.append(list(df.columns))
-  for baris in df.itertuples(index=False):
-    ws.append(list(baris))
-  for row in ws.iter_rows():
-    for sel in row:
-      sel.data_type = "s"
-  for huruf, lebar in zip("ABCDEFG", (20, 28, 26, 35, 45, 14, 60)):
-    ws.column_dimensions[huruf].width = lebar
-  sementara = ARSIP.with_suffix(".tmp")
-  wb.save(sementara)
-  sementara.replace(ARSIP)
+def tambah_baris_arsip(baris_dict: dict):
+    ws = get_worksheet()
+    nilai = [baris_dict.get(k, "") for k in KOLOM_ARSIP]
+    ws.append_row(nilai, value_input_option="RAW")
 
 
 def reset_form():
-  for k in LABEL:
-    st.session_state[k] = ""
-  st.session_state.putaran += 1
-  st.session_state.pop("notif", None)
+    for k in LABEL:
+        st.session_state[k] = ""
+    st.session_state.putaran += 1
+    st.session_state.pop("notif", None)
 
 
 def simpan():
-  data = {k: st.session_state[k].strip() for k in LABEL}
-  if not data["nomor_surat"] and not data["perihal"]:
-    st.session_state.notif = ("error", "Isi minimal Nomor Surat atau Perihal.")
-    return
-  if data["tanggal_surat"]:
+    data = {k: st.session_state[k].strip() for k in LABEL}
+    if not data["nomor_surat"] and not data["perihal"]:
+        st.session_state.notif = ("error", "Isi minimal Nomor Surat atau Perihal.")
+        return
+    if data["tanggal_surat"]:
+        try:
+            if not re.fullmatch(r"\d{2}-\d{2}-\d{4}", data["tanggal_surat"]):
+                raise ValueError
+            datetime.strptime(data["tanggal_surat"], "%d-%m-%Y")
+        except ValueError:
+            st.session_state.notif = (
+                "error",
+                "Tanggal harus DD-MM-YYYY, contoh 05-12-2026.",
+            )
+            return
     try:
-      if not re.fullmatch(r"\d{2}-\d{2}-\d{4}", data["tanggal_surat"]):
-        raise ValueError
-      datetime.strptime(data["tanggal_surat"], "%d-%m-%Y")
-    except ValueError:
-      st.session_state.notif = (
-          "error",
-          "Tanggal harus DD-MM-YYYY, contoh 05-12-2026.",
-      )
-      return
-  try:
-    df = muat_arsip()
-    ganda = (
-        data["nomor_surat"] != ""
-        and (
-            (df[LABEL["nomor_surat"]] == data["nomor_surat"])
-            & (df[LABEL["instansi_pengirim"]] == data["instansi_pengirim"])
-        ).any()
-    )
-    if ganda:
-      st.session_state.notif = ("warning", "Surat ini sudah ada di arsip.")
-      return
-    baru = {"Timestamp": datetime.now().strftime("%d-%m-%Y %H:%M:%S")}
-    baru.update({LABEL[k]: v for k, v in data.items()})
-    tulis_arsip(pd.concat([df, pd.DataFrame([baru])], ignore_index=True))
-  except PermissionError:
-    st.session_state.notif = (
-        "error",
-        "Gagal menyimpan. Tutup file Excel arsip lalu coba lagi.",
-    )
-    return
-  except Exception as e:
-    st.session_state.notif = (
-        "error",
-        f"Gagal menyimpan arsip ({type(e).__name__}).",
-    )
-    return
-  reset_form()
-  st.session_state.notif = ("success", "Surat tersimpan ke arsip.")
+        df = muat_arsip()
+        ganda = (
+            data["nomor_surat"] != ""
+            and not df.empty
+            and (
+                (df[LABEL["nomor_surat"]] == data["nomor_surat"])
+                & (df[LABEL["instansi_pengirim"]] == data["instansi_pengirim"])
+            ).any()
+        )
+        if ganda:
+            st.session_state.notif = ("warning", "Surat ini sudah ada di arsip.")
+            return
+        baru = {"Timestamp": datetime.now().strftime("%d-%m-%Y %H:%M:%S")}
+        baru.update({LABEL[k]: v for k, v in data.items()})
+        tambah_baris_arsip(baru)
+    except Exception as e:
+        st.session_state.notif = (
+            "error",
+            f"Gagal menyimpan ke Google Sheet ({type(e).__name__}: {e}).",
+        )
+        return
+    reset_form()
+    st.session_state.notif = ("success", "Surat tersimpan ke Google Sheet.")
+
+
+def buat_bytes_excel(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Arsip")
+    return buf.getvalue()
 
 
 # ---------- Konfigurasi & CSS Kustom ----------
@@ -405,132 +416,129 @@ st.markdown(
 
 st.session_state.setdefault("putaran", 0)
 for k in LABEL:
-  st.session_state.setdefault(k, "")
+    st.session_state.setdefault(k, "")
 
 # Navigasi Tab
 tab_scan, tab_arsip = st.tabs(["Scan Surat Masuk", "Riwayat Arsip"])
 
 with tab_scan:
-  kiri, kanan = st.columns([1, 1.2], gap="large")
+    kiri, kanan = st.columns([1, 1.2], gap="large")
 
-  with kiri:
-    with st.container(border=True):
-      st.subheader("1. Ambil gambar surat")
-      st.markdown(
-          '<div class="warning-box">⚠️ <b>Perhatian:</b> Jangan pindai surat'
-          ' rahasia karena gambar dikirim ke server Google.</div>',
-          unsafe_allow_html=True,
-      )
-      sumber = st.radio(
-          "Sumber gambar",
-          ["Upload File Gambar", "Gunakan Kamera"],
-          horizontal=True,
-      )
-      n = st.session_state.putaran
-      if sumber == "Upload File Gambar":
-        file = st.file_uploader(
-            "File JPG/PNG", type=["jpg", "jpeg", "png"], key=f"up{n}"
-        )
-      else:
-        file = st.camera_input("Foto surat", key=f"cam{n}")
-
-      if file and sumber == "Upload File Gambar":
-        st.image(file, use_container_width=True)
-
-      if st.button(
-          "Scan & Ekstrak Otomatis",
-          type="primary",
-          disabled=file is None,
-          use_container_width=True,
-      ):
-        api_key = baca_setting("GEMINI_API_KEY")
-        if not api_key:
-          st.error(
-              "API key belum diset. Isi GEMINI_API_KEY di file .env atau"
-              " Secrets."
-          )
-        else:
-          st.session_state.pop("notif", None)
-          for k in LABEL:
-            st.session_state[k] = ""
-          try:
-            with st.spinner("Membaca surat..."):
-              hasil = ekstrak_surat(kompres_gambar(file.getvalue()), api_key)
-            st.session_state.update(hasil)
-            if any(hasil.values()):
-              st.success("Selesai. Cocokkan hasilnya dengan surat asli.")
+    with kiri:
+        with st.container(border=True):
+            st.subheader("1. Ambil gambar surat")
+            st.markdown(
+                '<div class="warning-box">⚠️ <b>Perhatian:</b> Jangan pindai surat'
+                ' rahasia karena gambar dikirim ke server Google.</div>',
+                unsafe_allow_html=True,
+            )
+            sumber = st.radio(
+                "Sumber gambar",
+                ["Upload File Gambar", "Gunakan Kamera"],
+                horizontal=True,
+            )
+            n = st.session_state.putaran
+            if sumber == "Upload File Gambar":
+                file = st.file_uploader(
+                    "File JPG/PNG", type=["jpg", "jpeg", "png"], key=f"up{n}"
+                )
             else:
-              st.warning(
-                  "Tidak ada data terbaca. Mungkin foto buram, coba foto ulang."
-              )
-          except Exception as e:
-            st.error(pesan_error(e))
+                file = st.camera_input("Foto surat", key=f"cam{n}")
 
-  with kanan:
-    with st.container(border=True):
-      st.subheader("2. Periksa dan simpan")
-      st.text_input(LABEL["nomor_surat"], key="nomor_surat")
+            if file and sumber == "Upload File Gambar":
+                st.image(file, use_container_width=True)
 
-      kol_tgl, kol_sifat = st.columns(2)
-      with kol_tgl:
-        st.text_input(
-            LABEL["tanggal_surat"],
-            key="tanggal_surat",
-            placeholder="05-12-2026",
-        )
-      with kol_sifat:
-        st.selectbox(LABEL["sifat_surat"], SIFAT, key="sifat_surat")
+            if st.button(
+                "Scan & Ekstrak Otomatis",
+                type="primary",
+                disabled=file is None,
+                use_container_width=True,
+            ):
+                api_key = baca_setting("GEMINI_API_KEY")
+                if not api_key:
+                    st.error(
+                        "API key belum diset. Isi GEMINI_API_KEY di file .env atau"
+                        " Secrets."
+                    )
+                else:
+                    st.session_state.pop("notif", None)
+                    for k in LABEL:
+                        st.session_state[k] = ""
+                    try:
+                        with st.spinner("Membaca surat..."):
+                            hasil = ekstrak_surat(kompres_gambar(file.getvalue()), api_key)
+                        st.session_state.update(hasil)
+                        if any(hasil.values()):
+                            st.success("Selesai. Cocokkan hasilnya dengan surat asli.")
+                        else:
+                            st.warning(
+                                "Tidak ada data terbaca. Mungkin foto buram, coba foto ulang."
+                            )
+                    except Exception as e:
+                        st.error(pesan_error(e))
 
-      st.text_input(LABEL["instansi_pengirim"], key="instansi_pengirim")
-      st.text_area(LABEL["perihal"], key="perihal", height=100)
-      st.text_area(LABEL["isi_ringkas"], key="isi_ringkas", height=120)
+    with kanan:
+        with st.container(border=True):
+            st.subheader("2. Periksa dan simpan")
+            st.text_input(LABEL["nomor_surat"], key="nomor_surat")
 
-      a, b = st.columns(2)
-      a.button(
-          "Simpan ke Arsip Excel",
-          on_click=simpan,
-          type="primary",
-          use_container_width=True,
-      )
-      b.button("Reset Form", on_click=reset_form, use_container_width=True)
+            kol_tgl, kol_sifat = st.columns(2)
+            with kol_tgl:
+                st.text_input(
+                    LABEL["tanggal_surat"],
+                    key="tanggal_surat",
+                    placeholder="05-12-2026",
+                )
+            with kol_sifat:
+                st.selectbox(LABEL["sifat_surat"], SIFAT, key="sifat_surat")
 
-      if "notif" in st.session_state:
-        jenis, pesan = st.session_state.notif
-        getattr(st, jenis)(pesan)
+            st.text_input(LABEL["instansi_pengirim"], key="instansi_pengirim")
+            st.text_area(LABEL["perihal"], key="perihal", height=100)
+            st.text_area(LABEL["isi_ringkas"], key="isi_ringkas", height=120)
+
+            a, b = st.columns(2)
+            a.button(
+                "Simpan ke Google Sheet",
+                on_click=simpan,
+                type="primary",
+                use_container_width=True,
+            )
+            b.button("Reset Form", on_click=reset_form, use_container_width=True)
+
+            if "notif" in st.session_state:
+                jenis, pesan = st.session_state.notif
+                getattr(st, jenis)(pesan)
 
 with tab_arsip:
-  with st.container(border=True):
-    st.subheader("Riwayat arsip surat masuk")
-    try:
-      df = muat_arsip()
-    except Exception:
-      st.error(
-          "File arsip tidak bisa dibaca. Tutup Excel atau periksa apakah file"
-          " rusak."
-      )
-      st.stop()
+    with st.container(border=True):
+        st.subheader("Riwayat arsip surat masuk")
+        try:
+            df = muat_arsip()
+        except Exception as e:
+            st.error(f"Google Sheet tidak bisa dibaca: {type(e).__name__} - {e}")
+            st.stop()
 
-    if df.empty:
-      st.info("Belum ada surat tersimpan.")
-    else:
-      st.dataframe(df, hide_index=True, use_container_width=True)
-      st.download_button(
-          "Download Excel",
-          ARSIP.read_bytes(),
-          file_name=ARSIP.name,
-          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          type="primary",
-      )
-      st.divider()
-      i = st.selectbox(
-          "Pilih surat untuk disalin",
-          list(reversed(range(len(df)))),
-          format_func=lambda x: (
-              f"{df.iloc[x, 1] or '(tanpa nomor)'} | {df.iloc[x, 4]}"
-          ),
-      )
-      st.caption("Arahkan kursor ke kotak, lalu klik ikon salin di kanan atas.")
-      for kolom, nilai in df.iloc[i].items():
-        if kolom != "Timestamp" and nilai:
-          st.caption(kolom)
-          st.code(nilai, language=None, wrap_lines=True)
+        if df.empty:
+            st.info("Belum ada surat tersimpan.")
+        else:
+            st.dataframe(df, hide_index=True, use_container_width=True)
+            st.download_button(
+                "Download Excel",
+                buat_bytes_excel(df),
+                file_name="arsip_surat_masuk.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+            )
+            st.divider()
+            i = st.selectbox(
+                "Pilih surat untuk disalin",
+                list(reversed(range(len(df)))),
+                format_func=lambda x: (
+                    f"{df.iloc[x, 1] or '(tanpa nomor)'} | {df.iloc[x, 4]}"
+                ),
+            )
+            st.caption("Arahkan kursor ke kotak, lalu klik ikon salin di kanan atas.")
+            for kolom, nilai in df.iloc[i].items():
+                if kolom != "Timestamp" and nilai:
+                    st.caption(kolom)
+                    st.code(nilai, language=None, wrap_lines=True)
