@@ -200,7 +200,7 @@ def simpan():
             st.session_state.notif = ("warning", "Surat ini sudah ada di arsip.")
             return
         wib = timezone(timedelta(hours=7))
-baru = {"Timestamp": datetime.now(wib).strftime("%d-%m-%Y %H:%M:%S")}
+        baru = {"Timestamp": datetime.now(wib).strftime("%d-%m-%Y %H:%M:%S")}
         baru.update({LABEL[k]: v for k, v in data.items()})
         tambah_baris_arsip(baru)
     except Exception as e:
